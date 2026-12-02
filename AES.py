@@ -111,12 +111,19 @@ def aes128_encrypt_block(plaintext: bytes, key: bytes) -> bytes:
 def change_random_bit(valeur, nb):
     b = bytearray(valeur)
     octets_possibles = list(range(0, 15))
-    for i in octets_possibles:
-        id = random.randint(0, len(octets_possibles)-1)
-        nboctet = octets_possibles.pop(id)
-        b[nboctet] = b[nboctet] + 1
+    if nb == 0: return b;
+    for i in range(1, nb):
+        byte_id = random.randint(0, 15)
+        #bit_id = random.randint(0, 15)
+        #b[byte_id] ^= 1 << bit_id 
+        b[byte_id] = b[byte_id] + 1
 
     return b
+
+def hamming(hex1, hex2):
+    print(hex1)
+    print(hex2)
+    return sum(c1 != c2 for c1, c2 in zip(hex1, hex2))
 
 # Test du chiffrement 
 
@@ -132,6 +139,7 @@ if __name__ == "__main__":
     assert chiffre == attendu, "Erreur dans le chiffrement !"
     print("Test NIST validé avec succès.")
 
-    for i in range(0, 9):
+    for i in range(0, 5):
         erreur = change_random_bit(texte_clair, i)
-        print(f"{i} bits changés : {erreur.hex()}")
+        chiffre_erreur = aes128_encrypt_block(erreur, cle_secrete)
+        print(f"{i} bits changés : {chiffre_erreur.hex()} Hamming : {hamming(attendu.hex(), chiffre_erreur.hex())}")
