@@ -1,4 +1,5 @@
 import numpy as np
+import random
 
 # Table S-Box standard (FIPS 197) --> Permet la substitution non-linéaire des octets
 SBOX = np.array([
@@ -107,6 +108,15 @@ def aes128_encrypt_block(plaintext: bytes, key: bytes) -> bytes:
     # Extraction colonne par colonne
     return state.tobytes(order='F')
 
+def change_random_bit(valeur, nb):
+    b = bytearray(valeur)
+    octets_possibles = list(range(0, 15))
+    for i in octets_possibles:
+        id = random.randint(0, len(octets_possibles)-1)
+        nboctet = octets_possibles.pop(id)
+        b[nboctet] = b[nboctet] + 1
+
+    return b
 
 # Test du chiffrement 
 
@@ -121,3 +131,7 @@ if __name__ == "__main__":
     print(f"Attendu (NIST) : {attendu.hex()}")
     assert chiffre == attendu, "Erreur dans le chiffrement !"
     print("Test NIST validé avec succès.")
+
+    for i in range(0, 9):
+        erreur = change_random_bit(texte_clair, i)
+        print(f"{i} bits changés : {erreur.hex()}")
