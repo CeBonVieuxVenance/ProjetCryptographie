@@ -1,5 +1,6 @@
 import numpy as np
 import random
+import zlib
 
 # Table S-Box standard (FIPS 197) --> Permet la substitution non-linéaire des octets
 SBOX = np.array([
@@ -151,20 +152,21 @@ INV_SBOX = np.array([
 
 
 def inv_sub_bytes(state: np.ndarray) -> np.ndarray:
-    """Substitution inverse via la table INV_SBOX."""
+    
     return INV_SBOX[state]
 
 
 def inv_shift_rows(state: np.ndarray) -> np.ndarray:
-    """Décalage circulaire vers la droite de chaque ligne r de r positions."""
+
     shifted = state.copy()
+    
     for r in range(1, 4):
         shifted[r] = np.roll(state[r], r)
     return shifted
 
 
 def inv_mix_columns(state: np.ndarray) -> np.ndarray:
-    """Multiplication matricielle inverse dans GF(2^8) par {0e, 0b, 0d, 09}."""
+
     s0, s1, s2, s3 = state[0], state[1], state[2], state[3]
 
     # Précalcul des puissances de 2 (x2, x4, x8) via xtime
@@ -191,7 +193,7 @@ def inv_mix_columns(state: np.ndarray) -> np.ndarray:
 
 
 def aes128_decrypt_block(ciphertext: bytes, key: bytes) -> bytes:
-    """Déchiffre un bloc exact de 16 octets avec AES-128."""
+
     assert len(ciphertext) == 16 and len(key) == 16, "Le bloc et la clé doivent faire 16 octets."
 
     state = np.frombuffer(ciphertext, dtype=np.uint8).reshape((4, 4), order='F').copy()
@@ -235,6 +237,206 @@ def hamming(hex1, hex2):
     b2 = bytearray.fromhex(hex2)
     return sum((x ^ y).bit_count() for x, y in zip(b1, b2))
 
+#############################################################
+#
+#           Matrice corrective
+#
+#############################################################
+
+G = np.array([
+    [1, 0, 0, 0,  1, 1, 0,  1],
+    [0, 1, 0, 0,  1, 0, 1,  1],
+    [0, 0, 1, 0,  0, 1, 1,  1],
+    [0, 0, 0, 1,  1, 1, 1,  0]
+], dtype=np.uint8)
+
+# Matrice de contrôle de parité H (4x8) telle que (G @ H.T) % 2 == 0
+H = np.array([
+    [1, 1, 0, 1,  1, 0, 0,  0],
+    [1, 0, 1, 1,  0, 1, 0,  0],
+    [0, 1, 1, 1,  0, 0, 1,  0],
+    [1, 1, 1, 0,  0, 0, 0,  1]
+], dtype=np.uint8)
+
+# Table de correspondance : syndrome (entier 0..15) -> index du bit à corriger (0..7)
+# Si le syndrome n'est pas dans cette table, il y a au moins 2 erreurs (irrécupérable)
+SYNDROME_TO_BIT = {
+    int("".join(map(str, H[:, col])), 2): col for col in range(8)
+}
+
+
+class UnrecoverableError(Exception):
+    
+    pass
+
+
+def encode_block_hamming(aes_block: bytes) -> bytes:
+    
+    assert len(aes_block) == 16, "Le bloc AES doit faire 16 octets."
+    
+    # Conversion en tableau de 128 bits, regroupés en 32 quartets de 4 bits
+    bits = np.unpackbits(np.frombuffer(aes_block, dtype=np.uint8))
+    nibbles = bits.reshape((32, 4))
+    
+    # Encodage matriciel dans GF(2) : (32, 4) @ (4, 8) -> (32, 8)
+    encoded_words = (nibbles @ G) % 2
+    
+    # Reconversion en 32 octets
+    return np.packbits(encoded_words).tobytes()
+
+
+def decode_block_hamming(encoded_block: bytes) -> tuple[bytes, int]:
+    
+    assert len(encoded_block) == 32, "Le bloc encodé doit faire 32 octets."
+    
+    words = np.unpackbits(np.frombuffer(encoded_block, dtype=np.uint8)).reshape((32, 8))
+    
+    # Calcul des 32 syndromes simultanément : (32, 8) @ (8, 4) -> (32, 4)
+    syndromes = (words @ H.T) % 2
+    
+    corrected_count = 0
+    for i in range(32):
+        syn_vec = syndromes[i]
+        if np.any(syn_vec != 0):
+            syn_val = int("".join(map(str, syn_vec)), 2)
+            if syn_val in SYNDROME_TO_BIT:
+                # 1 erreur détectée : correction par inversion du bit fautif
+                err_pos = SYNDROME_TO_BIT[syn_val]
+                words[i, err_pos] ^= 1
+                corrected_count += 1
+            else:
+                # Syndrome inconnu (parité globale incohérente) : >= 2 erreurs dans ce mot
+                raise UnrecoverableError(
+                    f"Erreur double irrécupérable détectée sur le mot {i} (syndrome={syn_vec.tolist()}). Renvoi requis."
+                )
+    
+    # Extraction des 4 premiers bits (données) de chaque mot corrigé -> 32 * 4 = 128 bits
+    decoded_nibbles = words[:, :4]
+    return np.packbits(decoded_nibbles).tobytes(), corrected_count
+
+def pack_message_with_crc(message_12b: bytes) -> bytes:
+    """
+    Assemble 12 octets de données utiles + 4 octets de checksum CRC-32
+    pour former un bloc AES exact de 16 octets.
+    """
+    assert len(message_12b) == 12, "Le message utile doit faire 12 octets."
+    crc = zlib.crc32(message_12b).to_bytes(4, byteorder="big")
+    return message_12b + crc
+
+
+def verify_and_unpack_crc(decrypted_block: bytes) -> tuple[bool, bytes]:
+    """
+    Vérifie l'intégrité du bloc de 16 octets après déchiffrement AES.
+    Retourne (True, message_12b) si le CRC est valide, (False, b"") sinon.
+    """
+    payload = decrypted_block[:12]
+    received_crc = decrypted_block[12:]
+    expected_crc = zlib.crc32(payload).to_bytes(4, byteorder="big")
+    return (received_crc == expected_crc), payload
+
+
+def receiver_process(transmitted_32b: bytes, key: bytes) -> dict:
+    """
+    Simule le comportement complet du récepteur :
+    1. Décodage et correction matricielle de Hamming (8,4)
+    2. Déchiffrement AES-128
+    3. Vérification de l'intégrité par CRC-32
+    """
+    try:
+        repaired_cipher, bits_corrected = decode_block_hamming(transmitted_32b)
+    except UnrecoverableError as e:
+        return {
+            "status": "NACK_HAMMING",
+            "bits_corrected": 0,
+            "data": None,
+            "detail": str(e),
+        }
+
+    decrypted_block = aes128_decrypt_block(repaired_cipher, key)
+    is_valid, payload = verify_and_unpack_crc(decrypted_block)
+
+    if is_valid:
+        return {
+            "status": "ACK_OK",
+            "bits_corrected": bits_corrected,
+            "data": payload,
+            "detail": f"Message intact ({bits_corrected} bit(s) corrigé(s)).",
+        }
+    else:
+        return {
+            "status": "NACK_CRC",
+            "bits_corrected": bits_corrected,
+            "data": None,
+            "detail": "Faux positif Hamming (>= 3 erreurs sur un mot) : CRC invalide après déchiffrement.",
+        }
+
+
+def run_deterministic_tests():
+    """Vérifie chaque cas limite de manière reproductible."""
+    key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+    secret_msg = b"ProjetAES128"  # 12 octets exacts
+    block_16b = pack_message_with_crc(secret_msg)
+
+    cipher = aes128_encrypt_block(block_16b, key)
+    encoded_32b = encode_block_hamming(cipher)
+
+    print("=== 1. TESTS DÉTERMINISTES ===")
+
+    # Cas A : Aucune erreur (0 bit modifié)
+    res_0 = receiver_process(encoded_32b, key)
+    assert res_0["status"] == "ACK_OK" and res_0["data"] == secret_msg
+    print(f"[OK] Cas 0 erreur   -> {res_0['status']} | {res_0['detail']}")
+
+    # Cas B : 1 bit modifié sur chacun des 256 bits possibles (test exhaustif)
+    for bit_pos in range(256):
+        corrupted = bytearray(encoded_32b)
+        corrupted[bit_pos // 8] ^= 1 << (bit_pos % 8)
+        res_1 = receiver_process(bytes(corrupted), key)
+        assert res_1["status"] == "ACK_OK" and res_1["data"] == secret_msg, f"Échec sur le bit {bit_pos}"
+    print("[OK] Cas 1 erreur   -> 256/256 positions testées et corrigées à 100 %.")
+
+    # Cas C : 2 bits modifiés dans le MÊME octet (mot de code Hamming) -> Doit lever NACK_HAMMING
+    corrupted_2 = bytearray(encoded_32b)
+    corrupted_2[0] ^= 0b00000011  # Bascule les bits 0 et 1 du premier mot de 8 bits
+    res_2 = receiver_process(bytes(corrupted_2), key)
+    assert res_2["status"] == "NACK_HAMMING"
+    print(f"[OK] Cas 2 erreurs  -> {res_2['status']} | Demande de renvoi déclenchée.")
+
+    # Cas D : 3 bits modifiés dans le MÊME octet -> Trompe Hamming, mais rattrapé par CRC-32 !
+    corrupted_3 = bytearray(encoded_32b)
+    corrupted_3[0] ^= 0b00000111  # Bascule 3 bits dans le même mot
+    res_3 = receiver_process(bytes(corrupted_3), key)
+    assert res_3["status"] == "NACK_CRC"
+    print(f"[OK] Cas 3 erreurs  -> {res_3['status']} | {res_3['detail']}")
+
+
+def run_statistical_benchmark(trials: int = 1000):
+    """Mesure les taux de récupération selon le nombre de fautes aléatoires."""
+    key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+    block_16b = pack_message_with_crc(b"ProjetAES128")
+    encoded_32b = encode_block_hamming(aes128_encrypt_block(block_16b, key))
+
+    print(f"\n=== 2. SIMULATION STATISTIQUE ({trials} essais par niveau de faute) ===")
+    print(f"{'Fautes':<8} | {'Corrigés (ACK)':<16} | {'Rejet Hamming':<16} | {'Rejet CRC':<12}")
+    print("-" * 60)
+
+    for nb_faults in [1, 2, 3, 5, 8, 12, 20]:
+        counts = {"ACK_OK": 0, "NACK_HAMMING": 0, "NACK_CRC": 0}
+        for _ in range(trials):
+            buf = bytearray(encoded_32b)
+            for pos in random.sample(range(256), k=nb_faults):
+                buf[pos // 8] ^= 1 << (pos % 8)
+            res = receiver_process(bytes(buf), key)
+            counts[res["status"]] += 1
+
+        print(
+            f"{nb_faults:<8} | "
+            f"{counts['ACK_OK'] / trials * 100:>13.1f} % | "
+            f"{counts['NACK_HAMMING'] / trials * 100:>13.1f} % | "
+            f"{counts['NACK_CRC'] / trials * 100:>9.1f} %"
+        )
+
+
 # Test du chiffrement 
 
 if __name__ == "__main__":
@@ -258,3 +460,7 @@ dechiffre = aes128_decrypt_block(chiffre, cle_secrete)
 print(f"Déchiffré      : {dechiffre.hex()}")
 assert dechiffre == texte_clair, "Erreur dans le déchiffrement !"
 print("Déchiffrement NIST validé avec succès.")
+
+run_deterministic_tests()
+run_statistical_benchmark(trials=1000)
+    
