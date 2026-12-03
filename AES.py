@@ -1,6 +1,7 @@
 import numpy as np
 import random
 import zlib
+import matplotlib.pyplot as plt
 
 # Table S-Box standard (FIPS 197) --> Permet la substitution non-linéaire des octets
 SBOX = np.array([
@@ -410,31 +411,63 @@ def run_deterministic_tests():
     print(f"[OK] Cas 3 erreurs  -> {res_3['status']} | {res_3['detail']}")
 
 
-def run_statistical_benchmark(trials: int = 1000):
-    """Mesure les taux de récupération selon le nombre de fautes aléatoires."""
+def run_statistical_benchmark(trials: int = 1000, max_faults: int = 25):
+    """Mesure les taux de récupération selon le nombre de fautes aléatoires et trace le graphique."""
     key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
     block_16b = pack_message_with_crc(b"ProjetAES128")
     encoded_32b = encode_block_hamming(aes128_encrypt_block(block_16b, key))
+
+    faults_range = list(range(0, max_faults + 1))
+    ack_rates = []
+    hamming_reject_rates = []
+    crc_reject_rates = []
 
     print(f"\n=== 2. SIMULATION STATISTIQUE ({trials} essais par niveau de faute) ===")
     print(f"{'Fautes':<8} | {'Corrigés (ACK)':<16} | {'Rejet Hamming':<16} | {'Rejet CRC':<12}")
     print("-" * 60)
 
-    for nb_faults in [1, 2, 3, 5, 8, 12, 20]:
+    for nb_faults in faults_range:
         counts = {"ACK_OK": 0, "NACK_HAMMING": 0, "NACK_CRC": 0}
         for _ in range(trials):
             buf = bytearray(encoded_32b)
-            for pos in random.sample(range(256), k=nb_faults):
-                buf[pos // 8] ^= 1 << (pos % 8)
+            if nb_faults > 0:
+                for pos in random.sample(range(256), k=nb_faults):
+                    buf[pos // 8] ^= 1 << (pos % 8)
             res = receiver_process(bytes(buf), key)
             counts[res["status"]] += 1
 
+        pct_ack = counts["ACK_OK"] / trials * 100
+        pct_hamming = counts["NACK_HAMMING"] / trials * 100
+        pct_crc = counts["NACK_CRC"] / trials * 100
+
+        ack_rates.append(pct_ack)
+        hamming_reject_rates.append(pct_hamming)
+        crc_reject_rates.append(pct_crc)
+
         print(
             f"{nb_faults:<8} | "
-            f"{counts['ACK_OK'] / trials * 100:>13.1f} % | "
-            f"{counts['NACK_HAMMING'] / trials * 100:>13.1f} % | "
-            f"{counts['NACK_CRC'] / trials * 100:>9.1f} %"
+            f"{pct_ack:>13.1f} % | "
+            f"{pct_hamming:>13.1f} % | "
+            f"{pct_crc:>9.1f} %"
         )
+
+    plt.figure(figsize=(10, 6))
+
+    plt.plot(faults_range, ack_rates, marker="o", linewidth=2, color="#2ca02c", label="Corrigés (ACK)")
+    plt.plot(faults_range, hamming_reject_rates, marker="s", linewidth=2, color="#ff7f0e", label="Rejet Hamming")
+    plt.plot(faults_range, crc_reject_rates, marker="^", linewidth=2, color="#d62728", label="Rejet CRC")
+
+    plt.title(f"Résilience AES-128 + Hamming (8,4) + CRC-32 ({trials} essais / point)", fontsize=13, fontweight="bold")
+    plt.xlabel("Nombre de fautes injectées (bits altérés sur 256 bits)", fontsize=11)
+    plt.ylabel("Pourcentage (%)", fontsize=11)
+    plt.xticks(faults_range)
+    plt.ylim(-2, 105)
+    plt.grid(True, linestyle="--", alpha=0.6)
+    plt.legend(loc="center right", fontsize=10)
+    plt.tight_layout()
+
+    plt.savefig("courbes_resilience_aes.png", dpi=300)
+    plt.show()
 
 
 # Test du chiffrement 
@@ -456,11 +489,10 @@ if __name__ == "__main__":
         chiffre_erreur = aes128_encrypt_block(erreur, cle_secrete)
         print(f"{i} bits changés : {chiffre_erreur.hex()} Hamming : {hamming(attendu.hex(), chiffre_erreur.hex())}")
 
-dechiffre = aes128_decrypt_block(chiffre, cle_secrete)
-print(f"Déchiffré      : {dechiffre.hex()}")
-assert dechiffre == texte_clair, "Erreur dans le déchiffrement !"
-print("Déchiffrement NIST validé avec succès.")
+    dechiffre = aes128_decrypt_block(chiffre, cle_secrete)
+    print(f"Déchiffré      : {dechiffre.hex()}")
+    assert dechiffre == texte_clair, "Erreur dans le déchiffrement !"
+    print("Déchiffrement NIST validé avec succès.")
 
-run_deterministic_tests()
-run_statistical_benchmark(trials=1000)
-    
+    run_deterministic_tests()
+    run_statistical_benchmark(trials=1000)
