@@ -78,3 +78,36 @@ def aes128_decrypt_block(ciphertext: bytes, key: bytes) -> bytes:
     state = add_round_key(state, round_keys[0])
 
     return state.tobytes(order='F')
+
+def aes128_decrypt_steps(ciphertext: bytes, key: bytes) -> bytes:
+    """Déchiffre un bloc exact de 16 octets avec AES-128."""
+    assert len(ciphertext) == 16 and len(key) == 16, "Le bloc et la clé doivent faire 16 octets."
+
+    shifted_rows = []
+    mixed_columns = []
+
+    state = np.frombuffer(ciphertext, dtype=np.uint8).reshape((4, 4), order='F').copy()
+    round_keys = key_expansion(key)
+
+    # Ronde initiale inverse (Ronde 10)
+    state = add_round_key(state, round_keys[10])
+    state = inv_shift_rows(state)
+    shifted_rows.append(state)
+
+    state = inv_sub_bytes(state)
+
+    # 9 rondes principales inverses (de 9 à 1)
+    for r in range(9, 0, -1):
+        state = add_round_key(state, round_keys[r])
+        state = inv_mix_columns(state)
+        mixed_columns.append(state)
+
+        state = inv_shift_rows(state)
+        shifted_rows.append(state)
+
+        state = inv_sub_bytes(state)
+
+    # Ajout de la clé initiale (Ronde 0)
+    state = add_round_key(state, round_keys[0])
+
+    return (shifted_rows, mixed_columns)

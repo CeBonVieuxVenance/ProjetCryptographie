@@ -2,7 +2,7 @@ import random
 import matplotlib.pyplot as plt
 
 from aes_encrypt import aes128_encrypt_block
-from aes_decrypt import aes128_decrypt_block
+from aes_decrypt import aes128_decrypt_block, aes128_decrypt_steps
 from hamming_ecc import (
     change_random_bit,
     hamming,
@@ -115,21 +115,36 @@ if __name__ == "__main__":
     attendu     = bytes.fromhex("3925841d02dc09fbdc118597196a0b32")
 
     chiffre = aes128_encrypt_block(texte_clair, cle_secrete)
+    chiffre_erreur = bytes.fromhex("3925841d02dc09fbdc118597196a0b33") # On a simplement ajouté 1
 
+    # Chiffrage AES
     print(f"Chiffré obtenu : {chiffre.hex()}")
     print(f"Attendu (NIST) : {attendu.hex()}")
     assert chiffre == attendu, "Erreur dans le chiffrement !"
     print("Test NIST validé avec succès.")
 
-    for i in range(0, 5):
-        erreur = change_random_bit(texte_clair, i)
-        chiffre_erreur = aes128_encrypt_block(erreur, cle_secrete)
-        print(f"{i} bits changés : {chiffre_erreur.hex()} Hamming : {hamming(attendu.hex(), chiffre_erreur.hex())}")
-
+    # Déchiffrage AES
     dechiffre = aes128_decrypt_block(chiffre, cle_secrete)
     print(f"Déchiffré      : {dechiffre.hex()}")
     assert dechiffre == texte_clair, "Erreur dans le déchiffrement !"
     print("Déchiffrement NIST validé avec succès.")
 
+    # Effet cascade
+    shift_correct, mix_correct = aes128_decrypt_steps(chiffre, cle_secrete)
+    shift_erreur, mix_erreur = aes128_decrypt_steps(chiffre_erreur, cle_secrete)
+    shift_diff = []
+    mix_diff = []
+    # Effet cascade remarqué dès la 3-4ème itération -> D'où le range(3)
+    for i in range(3):
+        shift_diff.append(shift_correct[i] - shift_erreur[i])
+        mix_diff.append(mix_correct[i] - mix_erreur[i])
+
+    print("Erreurs en cascade après chaque ShiftedRow :\n", shift_diff)
+    print("Erreurs en cascade après chaque MixColumns :\n", mix_diff)
+
+    # -> On remarque que l'information est complètement perdue très rapidement
+
+    
     run_deterministic_tests()
     run_statistical_benchmark(trials=1000, max_faults=25)
+    
